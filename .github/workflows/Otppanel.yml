@@ -1,0 +1,635 @@
+require('dotenv').config();
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const TelegramBot = require('node-telegram-bot-api');
+const axios = require('axios');
+const cheerio = require('cheerio');
+const FormData = require('form-data');
+
+const BOT_TOKEN = process.env.BOT_TOKEN;
+const ADMIN_ID = String(process.env.ADMIN_ID || '').trim();
+const OTP_GROUP_URL = (process.env.OTP_GROUP_URL || '').trim();
+const IVAS_BASE = 'https://www.ivasms.com';
+const IVAS_CSRF = process.env.IVAS_CSRF_TOKEN || '';
+let currentCookie = process.env.IVAS_COOKIE || '';
+
+if (!BOT_TOKEN) {
+  console.error('Error: BOT_TOKEN Environment Variable set kora hoyni!');
+  process.exit(1);
+}
+
+const bot = new TelegramBot(BOT_TOKEN, { polling: true });
+bot.on('polling_error', (err) => console.error('TG Polling Error:', err.message));
+
+// Render 24/7 ping-er jonno HTTP server
+const PORT = process.env.PORT || 3000;
+http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  res.end('SR OTP Bot is Running!');
+}).listen(PORT, '0.0.0.0', () => {
+  console.log(`Web server listening on port ${PORT}`);
+});
+
+// ---- Services & Country Defaults ----
+const SERVICES = {
+  tg_call: { label: 'TG Calling', short: 'Calling', emoji: '✈️' },
+  wa_call: { label: 'WA Calling', short: 'Calling', emoji: '📞' },
+  fb: { label: 'Facebook', short: 'Facebook', emoji: '📘' },
+  tg: { label: 'Telegram', short: 'Telegram', emoji: '✈️' },
+  wa: { label: 'WhatsApp', short: 'WhatsApp', emoji: '💬' }
+};
+
+const SERVICE_ALIASES = {
+  tg_call: 'tg_call', tgcall: 'tg_call', telegram_call: 'tg_call',
+  wa_call: 'wa_call', wacall: 'wa_call', whatsapp_call: 'wa_call',
+  fb: 'fb', facebook: 'fb',
+  tg: 'tg', telegram: 'tg',
+  wa: 'wa', whatsapp: 'wa',
+  all: 'all'
+};
+
+const COUNTRY_META = {
+  bangladesh: { flag: '🇧🇩', code: '+880' },
+  india: { flag: '🇮🇳', code: '+91' },
+  pakistan: { flag: '🇵🇰', code: '+92' },
+  comoros: { flag: '🇰🇲', code: '+269' },
+  'el salvador': { flag: '🇸🇻', code: '+503' },
+  guatemala: { flag: '🇬🇹', code: '+502' },
+  honduras: { flag: '🇭🇳', code: '+504' },
+  montenegro: { flag: '🇲🇪', code: '+382' },
+  palestine: { flag: '🇵🇸', code: '+970' },
+  'saudi arabia': { flag: '🇸🇦', code: '+966' },
+  taiwan: { flag: '🇹🇼', code: '+886' },
+  'united arab emirates': { flag: '🇦🇪', code: '+971' },
+  uae: { flag: '🇦🇪', code: '+971' },
+  senegal: { flag: '🇸🇳', code: '+221' },
+  indonesia: { flag: '🇮🇩', code: '+62' },
+  philippines: { flag: '🇵🇭', code: '+63' },
+  usa: { flag: '🇺🇸', code: '+1' },
+  uk: { flag: '🇬🇧', code: '+44' }
+};
+
+const MAIN_KEYBOARD = {
+  keyboard: [
+    ['Get Number', 'Search Number'],
+    ['Live Traffic', 'Withdraw'],
+    ['Top Prefix']
+  ],
+  resize_keyboard: true,
+  is_persistent: true
+};
+
+// ---- Local Storage (numbers.json) ----
+const DATA_FILE = path.join(__dirname, 'numbers.json');
+const userState = new Map(); // chatId -> { mode, serviceKey, countryId }
+
+function loadStore() {
+  try {
+    if (fs.existsSync(DATA_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+      if (Array.isArray(parsed.countries)) return parsed;
+    }
+  } catch (err) {
+    console.error('Store read error:', err.message);
+  }
+  return { nextCountryId: 1, countries: [] };
+}
+
+function saveStore(store) {
+  fs.writeFileSync(DATA_FILE, JSON.stringify(store, null, 2), 'utf8');
+}
+
+function isAdmin(userId) {
+  return Boolean(ADMIN_ID) && String(userId) === ADMIN_ID;
+}
+
+function escapeHtml(text = '') {
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function normalizeDigits(str = '') {
+  return String(str).replace(/\D/g, '');
+}
+
+function titleCase(str = '') {
+  return str
+    .trim()
+    .replace(/\s+/g, ' ')
+    .split(' ')
+    .map((w) => (w ? w[0].toUpperCase() + w.slice(1).toLowerCase() : ''))
+    .join(' ');
+}
+
+function getCountryMeta(name, customCode = '') {
+  const key = name.trim().toLowerCase();
+  const found = COUNTRY_META[key] || { flag: '🌐', code: '' };
+  let code = (customCode || found.code || '').trim();
+  if (code && !code.startsWith('+')) code = `+${code.replace(/\D/g, '')}`;
+  return { flag: found.flag, code };
+}
+
+function extractNumbers(raw = '') {
+  return raw
+    .split(/[\s,;]+/)
+    .map((token) => token.replace(/[^\d+]/g, ''))
+    .filter((num) => {
+      const digits = normalizeDigits(num);
+      return digits.length >= 7 && digits.length <= 16;
+    })
+    .map((num) => (num.startsWith('+') ? num : `+${num}`));
+}
+
+function getCountryNumbers(country, serviceKey, prefix = '') {
+  const cleanPrefix = normalizeDigits(prefix);
+  return country.numbers.filter((item) => {
+    const svcMatch =
+      !serviceKey || item.service === 'all' || item.service === serviceKey;
+    if (!svcMatch) return false;
+    if (cleanPrefix) {
+      return normalizeDigits(item.num).startsWith(cleanPrefix);
+    }
+    return true;
+  });
+}
+
+function pickRandom(arr, count = 3) {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy.slice(0, count);
+}
+
+function getTopPrefixes(numberObjs, limit = 3) {
+  const freq = new Map();
+  numberObjs.forEach((item) => {
+    const d = normalizeDigits(item.num);
+    if (d.length < 6) return;
+    const p = d.slice(0, d.length >= 10 ? 7 : 6);
+    freq.set(p, (freq.get(p) || 0) + 1);
+  });
+  const sorted = Array.from(freq.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([p]) => p);
+  return sorted.length ? sorted.join(', ') : 'N/A';
+}
+
+function padRight(str, len) {
+  const s = String(str);
+  return s.length >= len ? s : s + ' '.repeat(len - s.length);
+}
+
+// ---- iVAS Cookie Auto-Update & getsms (15s cache) ----
+function mergeSetCookies(existingCookie, setCookieHeaders) {
+  if (!Array.isArray(setCookieHeaders) || !setCookieHeaders.length) {
+    return existingCookie;
+  }
+  const map = new Map();
+  existingCookie.split(';').forEach((part) => {
+    const idx = part.indexOf('=');
+    if (idx > 0) map.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
+  });
+  setCookieHeaders.forEach((header) => {
+    const pair = header.split(';')[0];
+    const idx = pair.indexOf('=');
+    if (idx > 0) map.set(pair.slice(0, idx).trim(), pair.slice(idx + 1).trim());
+  });
+  return Array.from(map.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+let rangesCache = { ts: 0, data: null };
+
+async function fetchIvasLiveRanges() {
+  if (!currentCookie || !IVAS_CSRF) {
+    throw new Error('MISSING_CREDS');
+  }
+  const now = Date.now();
+  if (rangesCache.data && now - rangesCache.ts < 15000) {
+    return rangesCache.data;
+  }
+
+  const today = new Date().toISOString().split('T')[0];
+  const form = new FormData();
+  form.append('from', today);
+  form.append('to', today);
+  form.append('_token', IVAS_CSRF);
+
+  const res = await axios.post(
+    `${IVAS_BASE}/portal/sms/received/getsms`,
+    form,
+    {
+      timeout: 15000,
+      headers: {
+        ...form.getHeaders(),
+        Cookie: currentCookie,
+        Origin: IVAS_BASE,
+        Referer: `${IVAS_BASE}/portal/sms/received`,
+        'X-Requested-With': 'XMLHttpRequest',
+        Accept: 'text/html, */*; q=0.01',
+        'Accept-Encoding': 'gzip, deflate, br',
+        'User-Agent':
+          'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Mobile Safari/537.36'
+      }
+    }
+  );
+
+  currentCookie = mergeSetCookies(currentCookie, res.headers['set-cookie']);
+
+  const html = typeof res.data === 'string' ? res.data : '';
+  const $ = cheerio.load(html);
+  const ranges = [];
+
+  $('.rng').each((_, el) => {
+    const onclick = $(el).attr('onclick') || '';
+    const match = onclick.match(/toggleRange\('([^']+)'/);
+    const rangeName = match
+      ? match[1].trim()
+      : $(el).find('.rname').text().trim();
+
+    if (rangeName) {
+      ranges.push({
+        range: rangeName,
+        count: parseInt($(el).find('.v-count').text().trim(), 10) || 0,
+        paid: parseInt($(el).find('.v-paid').text().trim(), 10) || 0,
+        unpaid: parseInt($(el).find('.v-unpaid').text().trim(), 10) || 0,
+        rev: $(el).find('.v-rev').text().trim() || ''
+      });
+    }
+  });
+
+  const result = { date: today, ranges };
+  rangesCache = { ts: now, data: result };
+  return result;
+}
+
+function formatIvasError(err) {
+  if (err.message === 'MISSING_CREDS') {
+    return 'Render-e IVAS_COOKIE ba IVAS_CSRF_TOKEN set kora hoyni.';
+  }
+  const code = err.response?.status;
+  if (code === 401 || code === 419) {
+    return 'iVAS session expire hoye geche! Notun Cookie ar _token Render-e update koro.';
+  }
+  if (code === 429) {
+    return 'Rate limit legeche. 1 minute por abar try koro.';
+  }
+  if (code === 403) {
+    return 'iVAS request block koreche (403 / Cloudflare). Cookie refresh kore dekho.';
+  }
+  return `iVAS data ante somossa hochhe (${code || err.message}).`;
+}
+
+async function getLiveTrafficSummary(countryName) {
+  try {
+    const { ranges } = await fetchIvasLiveRanges();
+    const key = countryName.toUpperCase();
+    const matched = ranges.filter((r) => r.range.toUpperCase().includes(key));
+    if (!matched.length) return '0 SMS (today)';
+    const total = matched.reduce((sum, r) => sum + r.count, 0);
+    const paid = matched.reduce((sum, r) => sum + r.paid, 0);
+    if (total === 0) return '0 SMS (today)';
+    const pct = ((paid / total) * 100).toFixed(1);
+    return `${pct}% (${paid}/${total} paid)`;
+  } catch {
+    return 'iVAS offline';
+  }
+}
+
+// ---- UI Screens ----
+function sendWelcome(chatId, userId) {
+  const lines = [
+    'Welcome to <b>SR OTP Bot</b>!',
+    '',
+    'Nicher button theke live number, traffic ba prefix check koro.'
+  ];
+  if (isAdmin(userId)) {
+    lines.push(
+      '',
+      '<b>Admin Commands:</b>',
+      '/addnum — Range o number add',
+      '/addcountry — 0-stock country add',
+      '/countries — Saved list dekho',
+      '/delcountry — Country delete'
+    );
+  }
+  bot.sendMessage(chatId, lines.join('\n'), {
+    parse_mode: 'HTML',
+    reply_markup: MAIN_KEYBOARD
+  });
+}
+
+function sendServiceMenu(chatId, editMsgId = null) {
+  const keyboard = [
+    [
+      { text: '✈️ Calling', callback_data: 'svc|tg_call' },
+      { text: '📞 Calling', callback_data: 'svc|wa_call' }
+    ],
+    [
+      { text: '📘 Facebook', callback_data: 'svc|fb' },
+      { text: '✈️ Telegram', callback_data: 'svc|tg' }
+    ],
+    [{ text: '💬 WhatsApp', callback_data: 'svc|wa' }]
+  ];
+  const opts = { reply_markup: { inline_keyboard: keyboard } };
+  if (editMsgId) {
+    return bot
+      .editMessageText('Select a service below:', {
+        chat_id: chatId,
+        message_id: editMsgId,
+        ...opts
+      })
+      .catch(() => bot.sendMessage(chatId, 'Select a service below:', opts));
+  }
+  return bot.sendMessage(chatId, 'Select a service below:', opts);
+}
+
+function sendCountryMenu(chatId, serviceKey, editMsgId = null) {
+  const store = loadStore();
+  if (!store.countries.length) {
+    const emptyText =
+      'Ekhono kono country/number add kora hoyni.\n\nAdmin /addnum diye range o number add korle ekhane country button chole asbe.';
+    const opts = {
+      reply_markup: {
+        inline_keyboard: [[{ text: 'Back To Services', callback_data: 'bksvc' }]]
+      }
+    };
+    return editMsgId
+      ? bot
+          .editMessageText(emptyText, {
+            chat_id: chatId,
+            message_id: editMsgId,
+            ...opts
+          })
+          .catch(() => bot.sendMessage(chatId, emptyText, opts))
+      : bot.sendMessage(chatId, emptyText, opts);
+  }
+
+  const countryButtons = store.countries.map((c) => {
+    const count = getCountryNumbers(c, serviceKey).length;
+    return {
+      text: `${c.flag} ${c.name} ${count.toLocaleString('en-US')}`,
+      callback_data: `cnt|${serviceKey}|${c.id}`
+    };
+  });
+
+  const rows = [];
+  for (let i = 0; i < countryButtons.length; i += 2) {
+    rows.push(countryButtons.slice(i, i + 2));
+  }
+  rows.push([{ text: 'Back To Services', callback_data: 'bksvc' }]);
+
+  const svc = SERVICES[serviceKey] || { label: serviceKey };
+  const text = `Available countries (${svc.label}):`;
+  const opts = { reply_markup: { inline_keyboard: rows } };
+
+  if (editMsgId) {
+    return bot
+      .editMessageText(text, { chat_id: chatId, message_id: editMsgId, ...opts })
+      .catch(() => bot.sendMessage(chatId, text, opts));
+  }
+  return bot.sendMessage(chatId, text, opts);
+}
+
+async function sendNumbersCard(
+  chatId,
+  serviceKey,
+  countryId,
+  prefix = '',
+  editMsgId = null
+) {
+  const store = loadStore();
+  const country = store.countries.find((c) => c.id === countryId);
+  const svc = SERVICES[serviceKey];
+
+  if (!country || !svc) {
+    return bot.sendMessage(chatId, 'Ei country ba service ar pawa jacche na.');
+  }
+
+  const matched = getCountryNumbers(country, serviceKey, prefix);
+  if (!matched.length) {
+    const msg = prefix
+      ? `<b>${escapeHtml(country.name)}</b>-e prefix <code>${escapeHtml(prefix)}</code> diye kono number pawa jayni.`
+      : `${country.flag} <b>${escapeHtml(country.name)}</b>-e ei service-er kono number ekhono nei (0 stock).`;
+    const rows = [];
+    if (prefix) {
+      rows.push([
+        {
+          text: 'Clear Prefix',
+          callback_data: `clrpre|${serviceKey}|${country.id}`
+        }
+      ]);
+    }
+    rows.push([
+      { text: 'Change Country', callback_data: `bkcnt|${serviceKey}` }
+    ]);
+    const opts = { parse_mode: 'HTML', reply_markup: { inline_keyboard: rows } };
+    return editMsgId
+      ? bot
+          .editMessageText(msg, { chat_id: chatId, message_id: editMsgId, ...opts })
+          .catch(() => bot.sendMessage(chatId, msg, opts))
+      : bot.sendMessage(chatId, msg, opts);
+  }
+
+  const picked = pickRandom(matched, 3);
+  const topPrefix = prefix ? `${prefix} (filtered)` : getTopPrefixes(matched, 3);
+  const traffic = await getLiveTrafficSummary(country.name);
+  const countryLine = country.code
+    ? `${country.name} (${country.code})`
+    : country.name;
+
+  const table = [
+    `${padRight('Service', 12)} | ${svc.emoji} ${svc.short}`,
+    `${padRight('Country', 12)} | ${country.flag} ${countryLine}`,
+    `${padRight('Top Prefix', 12)} | ${topPrefix}`,
+    `${padRight('Live Traffic', 12)} | ${traffic}`
+  ].join('\n');
+
+  const text = `${country.flag} <b>${escapeHtml(country.name)} Numbers Allocated</b>\n\n<pre>${escapeHtml(table)}</pre>\n<i>Number button-e tap korle copy hobe.</i>`;
+
+  const keyboard = picked.map((item) => [
+    {
+      text: `${svc.emoji} 📋 ${country.flag} ${item.num}`,
+      copy_text: { text: item.num }
+    }
+  ]);
+
+  keyboard.push([
+    { text: 'Change Country', callback_data: `bkcnt|${serviceKey}` },
+    { text: 'Set Prefix', callback_data: `pre|${serviceKey}|${country.id}` }
+  ]);
+  keyboard.push([
+    { text: 'Change Number', callback_data: `chg|${serviceKey}|${country.id}` }
+  ]);
+  if (prefix) {
+    keyboard.push([
+      { text: 'Clear Prefix', callback_data: `clrpre|${serviceKey}|${country.id}` }
+    ]);
+  }
+  keyboard.push([{ text: '💬 Connect ws checker', callback_data: 'wscheck' }]);
+  if (OTP_GROUP_URL) {
+    keyboard.push([{ text: 'OTP Group ↗', url: OTP_GROUP_URL }]);
+  }
+
+  const opts = {
+    parse_mode: 'HTML',
+    reply_markup: { inline_keyboard: keyboard }
+  };
+
+  if (editMsgId) {
+    try {
+      await bot.editMessageText(text, {
+        chat_id: chatId,
+        message_id: editMsgId,
+        ...opts
+      });
+    } catch (err) {
+      if (!String(err.message).includes('message is not modified')) {
+        await bot.sendMessage(chatId, text, opts);
+      }
+    }
+    return;
+  }
+  return bot.sendMessage(chatId, text, opts);
+}
+
+async function sendLiveTraffic(chatId, userId) {
+  const wait = await bot.sendMessage(chatId, 'iVAS live traffic check hochhe...');
+  try {
+    const { date, ranges } = await fetchIvasLiveRanges();
+    if (!ranges.length) {
+      return bot.editMessageText(
+        `Aj (${date}) iVAS-e kono live SMS traffic pawa jayni.`,
+        { chat_id: chatId, message_id: wait.message_id }
+      );
+    }
+
+    const totalAll = ranges.reduce((s, r) => s + r.count, 0);
+    const paidAll = ranges.reduce((s, r) => s + r.paid, 0);
+    const pctAll = totalAll ? ((paidAll / totalAll) * 100).toFixed(1) : '0.0';
+    const admin = isAdmin(userId);
+
+    const lines = ranges.slice(0, 20).map((r, i) => {
+      const pct = r.count ? ((r.paid / r.count) * 100).toFixed(1) : '0.0';
+      const base = `${i + 1}. <b>${escapeHtml(r.range)}</b> — ${r.count} SMS (${pct}% paid)`;
+      return admin && r.rev ? `${base} | ${escapeHtml(r.rev)}` : base;
+    });
+
+    bot.editMessageText(
+      `<b>iVAS Live Traffic (${date})</b>\nTotal: <b>${totalAll}</b> SMS | Paid: <b>${paidAll}</b> (${pctAll}%)\n\n${lines.join('\n')}`,
+      {
+        chat_id: chatId,
+        message_id: wait.message_id,
+        parse_mode: 'HTML',
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: 'Refresh Traffic', callback_data: 'live_refresh' }]
+          ]
+        }
+      }
+    );
+  } catch (err) {
+    bot.editMessageText(formatIvasError(err), {
+      chat_id: chatId,
+      message_id: wait.message_id
+    });
+  }
+}
+
+async function sendTopPrefix(chatId) {
+  const store = loadStore();
+  const sections = [];
+
+  if (store.countries.length) {
+    const localLines = store.countries
+      .filter((c) => c.numbers.length > 0)
+      .map(
+        (c) =>
+          `${c.flag} <b>${escapeHtml(c.name)}</b>: <code>${getTopPrefixes(c.numbers, 3)}</code> (${c.numbers.length} num)`
+      );
+    if (localLines.length) {
+      sections.push(`<b>Saved Top Prefixes:</b>\n${localLines.join('\n')}`);
+    }
+  }
+
+  try {
+    const { ranges } = await fetchIvasLiveRanges();
+    const topLive = [...ranges]
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 10)
+      .map((r, i) => `${i + 1}. <b>${escapeHtml(r.range)}</b> (${r.count} SMS)`);
+    if (topLive.length) {
+      sections.push(`<b>Live iVAS Top Ranges:</b>\n${topLive.join('\n')}`);
+    }
+  } catch {
+    // Live iVAS offline hole saved prefix dekhabe
+  }
+
+  const out = sections.length
+    ? sections.join('\n\n')
+    : 'Ekhono kono prefix ba live range data nei.';
+  bot.sendMessage(chatId, out, { parse_mode: 'HTML' });
+}
+
+// ---- Slash Commands ----
+bot.onText(/^\/start(?:@\w+)?$/, (msg) => {
+  userState.delete(msg.chat.id);
+  sendWelcome(msg.chat.id, msg.from.id);
+});
+bot.onText(/^\/getnumber(?:@\w+)?$/, (msg) => {
+  userState.delete(msg.chat.id);
+  sendServiceMenu(msg.chat.id);
+});
+bot.onText(/^\/live(?:@\w+)?$/, (msg) => sendLiveTraffic(msg.chat.id, msg.from.id));
+bot.onText(/^\/topprefix(?:@\w+)?$/, (msg) => sendTopPrefix(msg.chat.id));
+bot.onText(/^\/cancel(?:@\w+)?$/, (msg) => {
+  userState.delete(msg.chat.id);
+  bot.sendMessage(msg.chat.id, 'Cancel kora hoyeche.', { reply_markup: MAIN_KEYBOARD });
+});
+
+bot.onText(/^\/myid(?:@\w+)?$/, (msg) => {
+  bot.sendMessage(
+    msg.chat.id,
+    `Tomar Telegram User ID: <code>${msg.from.id}</code>\nEta Render-e <b>ADMIN_ID</b> name-e bosao.`,
+    { parse_mode: 'HTML' }
+  );
+});
+
+// Admin: 0-stock country add (optional)
+bot.onText(/^\/addcountry(?:@\w+)?(?:\s+(.+))?$/, (msg, match) => {
+  if (!isAdmin(msg.from.id)) {
+    return bot.sendMessage(msg.chat.id, 'Sudhu bot admin country add korte parbe.');
+  }
+  const raw = (match[1] || '').trim();
+  if (!raw) {
+    return bot.sendMessage(
+      msg.chat.id,
+      'Format: <code>/addcountry El Salvador | +503</code>',
+      { parse_mode: 'HTML' }
+    );
+  }
+  const parts = raw.split('|').map((s) => s.trim());
+  const name = titleCase(parts[0]);
+  const meta = getCountryMeta(name, parts[1] || '');
+  const store = loadStore();
+  let country = store.countries.find(
+    (c) => c.name.toLowerCase() === name.toLowerCase()
+  );
+  if (country) {
+    if (meta.code) country.code = meta.code;
+  } else {
+    country = {
+      id: `c${store.nextCountryId++}`,
+      name,
+      code: meta.code,
+      flag: meta.flag,
+      numbers: []
+    };
+    store.countries.push(country);
